@@ -1,5 +1,8 @@
-# Source PDFs — open-source textbooks the crawler ingests
-crawler-data/
+# Source PDFs and local data
+data/
+
+# Local-only context for Claude sessions
+context.md
 
 # Python
 __pycache__/
@@ -7,31 +10,19 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
 
-# Node / Electron
+# Node
 node_modules/
 dist/
-out/
-.npm/
-.pnpm-store/
 
 # Editors / OS
 .vscode/
 .idea/
 .DS_Store
 *.swp
-*.swo
 
-# Logs & env
-*.log
+# Env
 .env
 .env.local
 .env.*.local
-
-# Local artifacts
-*.db
-*.db.migrated
-*.sqlite
-*.sqlite3

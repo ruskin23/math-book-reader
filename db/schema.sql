@@ -1,38 +1,48 @@
--- Shared Postgres schema for TheKantProject.
--- Every module reads/writes this one database (default name: knowbase).
--- Apply with: psql -d knowbase -f db/schema.sql
---
--- IMPORTANT: this file uses CREATE TABLE IF NOT EXISTS throughout. That means
--- it will silently no-op against tables that already exist with an outdated
--- shape (e.g. an old `source_files` from before the indexer columns were
--- added). Apply against a fresh database. If you need to upgrade an existing
--- database, write explicit ALTER TABLE migrations rather than re-running this
--- file and expecting changes.
+-- Single source of truth for the database. Applied by `math-book-reader db reset`, which
+-- drops and recreates the whole database. Per-experiment vector tables
+-- (embeddings_<experiment>) are created by the vector store adapter.
 
--- pgvector is used by the indexer module.
 CREATE EXTENSION IF NOT EXISTS vector;
 
--- ── Crawler tables ────────────────────────────────────────────────
+CREATE TABLE books (
+    id                  SERIAL PRIMARY KEY,
+    title               TEXT NOT NULL,
+    authors             TEXT[],
+    total_pages         INT,
 
-CREATE TABLE IF NOT EXISTS books (
-    id          SERIAL PRIMARY KEY,
-    title       TEXT NOT NULL,
-    authors     TEXT[],
-    total_pages INT,
-    pdf_path    TEXT,
-    created_at  TIMESTAMP DEFAULT NOW()
+    file_hash           TEXT NOT NULL UNIQUE,
+    blob_key            TEXT NOT NULL,
+    file_name           TEXT NOT NULL,
+    file_size           BIGINT NOT NULL,
+
+    segmentation_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (segmentation_status IN ('pending', 'processing', 'processed', 'failed')),
+    segmentation_error  TEXT,
+
+    -- unknown: not processed yet; embedded: PDF has a TOC and headings were located;
+    -- unmatched: PDF has a TOC but no heading could be located; none: PDF has no TOC.
+    toc_status          TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (toc_status IN ('unknown', 'embedded', 'unmatched', 'none')),
+    toc_entry_count     INT NOT NULL DEFAULT 0,
+    headings_located    INT NOT NULL DEFAULT 0,
+
+    discovered_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    segmented_at        TIMESTAMPTZ
 );
 
-CREATE TABLE IF NOT EXISTS pages (
+CREATE INDEX idx_books_segmentation_status ON books(segmentation_status);
+CREATE INDEX idx_books_toc_status ON books(toc_status);
+
+CREATE TABLE pages (
     id          SERIAL PRIMARY KEY,
     book_id     INT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     page_number INT NOT NULL,
     content     TEXT,
     total_lines INT,
-    UNIQUE(book_id, page_number)
+    UNIQUE (book_id, page_number)
 );
 
-CREATE TABLE IF NOT EXISTS toc (
+CREATE TABLE toc (
     id          SERIAL PRIMARY KEY,
     book_id     INT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     level       INT NOT NULL,
@@ -41,101 +51,70 @@ CREATE TABLE IF NOT EXISTS toc (
     parent_id   INT REFERENCES toc(id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS extractions (
+CREATE INDEX idx_toc_book ON toc(book_id);
+
+CREATE TABLE extractions (
     id          SERIAL PRIMARY KEY,
     book_id     INT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    toc_id      INT REFERENCES toc(id) ON DELETE SET NULL,
     heading     TEXT NOT NULL,
     content     TEXT,
-    level       INT,
-    page_start  INT,
-    page_end    INT,
-    line_start  INT,
-    line_end    INT
+    level       INT NOT NULL,
+    page_start  INT NOT NULL,
+    page_end    INT NOT NULL,
+    line_start  INT NOT NULL,
+    line_end    INT NOT NULL
 );
 
--- Library manifest. Identity is SHA-256 file_hash.
--- Stage-prefixed columns let downstream modules track their own lifecycle
--- (segmentation_* owned by crawler, embedding_* owned by indexer's live path).
-CREATE TABLE IF NOT EXISTS source_files (
-    id                          SERIAL PRIMARY KEY,
-    file_hash                   TEXT NOT NULL UNIQUE,
-    path                        TEXT NOT NULL,
-    file_size                   BIGINT NOT NULL,
-    file_name                   TEXT NOT NULL,
-    normalized_name             TEXT NOT NULL,
+CREATE INDEX idx_extractions_book ON extractions(book_id);
+CREATE INDEX idx_extractions_toc ON extractions(toc_id);
 
-    -- Crawler stage.
-    segmentation_status         TEXT NOT NULL DEFAULT 'pending',
-                                -- pending | processing | processed | failed | skipped
-    book_id                     INT REFERENCES books(id) ON DELETE SET NULL,
-    segmentation_error          TEXT,
-    discovered_at               TIMESTAMP DEFAULT NOW(),
-    segmented_at                TIMESTAMP,
-    last_segmentation_error_at  TIMESTAMP,
-
-    -- Indexer "live" stage. Only the promoted experiment writes here;
-    -- one-off experiment runs never touch these columns.
-    embedding_status            TEXT NOT NULL DEFAULT 'pending',
-                                -- pending | processing | processed | failed
-    live_experiment             TEXT,
-    embedded_at                 TIMESTAMP,
-    embedding_error             TEXT,
-    last_embedding_error_at     TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_source_files_segmentation_status
-    ON source_files(segmentation_status);
-CREATE INDEX IF NOT EXISTS idx_source_files_embedding_status
-    ON source_files(embedding_status);
-
--- ── Indexer tables ────────────────────────────────────────────────
-
--- Per-experiment, per-book processing record. Lets multiple experiments
--- (different embedder / chunker / store combinations) coexist against
--- the same library without colliding on source_files.embedding_*.
-CREATE TABLE IF NOT EXISTS embedding_runs (
+CREATE TABLE embedding_runs (
     experiment   TEXT NOT NULL,
     book_id      INT  NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-    status       TEXT NOT NULL DEFAULT 'pending',
-                                 -- pending | processing | processed | failed
-    embedder     TEXT NOT NULL,  -- snapshot of model id at run time
-    chunker      TEXT NOT NULL,  -- snapshot of chunker id at run time
-    store        TEXT NOT NULL,  -- e.g. 'pgvector:embeddings_baseline'
+    status       TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'processing', 'processed', 'failed')),
+    embedder     TEXT NOT NULL,
+    chunker      TEXT NOT NULL,
+    store        TEXT NOT NULL,
     chunk_count  INT,
-    started_at   TIMESTAMP,
-    finished_at  TIMESTAMP,
+    started_at   TIMESTAMPTZ,
+    finished_at  TIMESTAMPTZ,
     error        TEXT,
     PRIMARY KEY (experiment, book_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_embedding_runs_status
-    ON embedding_runs(experiment, status);
-
--- Per-experiment vector tables (one per experiment, created lazily by
--- the pgvector store adapter) are named `embeddings_<experiment>` and
--- defined by the adapter at upsert time — they are *not* listed here
--- because their embedding dimension depends on the chosen embedder.
--- See indexer/src/stores/pgvector.py for the CREATE TABLE template.
-
--- ── Agent tables ──────────────────────────────────────────────────
-
--- Conversation history for the chat agent. The OpenAI Agents SDK stores
--- input items (user messages, assistant messages, tool calls/outputs) as
--- opaque JSON blobs keyed by session id. We implement the SDK's Session
--- protocol against these tables instead of the SDK's default SQLite store
--- so all knowbase state lives in one Postgres database.
-CREATE TABLE IF NOT EXISTS chat_sessions (
-    session_id  TEXT PRIMARY KEY,
-    created_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMP NOT NULL DEFAULT NOW()
+-- Key/value application state. `live_experiment` names the experiment that
+-- serves search and chat.
+CREATE TABLE app_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS chat_messages (
+CREATE TABLE jobs (
+    id          SERIAL PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'running'
+        CHECK (status IN ('running', 'done', 'failed')),
+    detail      TEXT,
+    total       INT NOT NULL DEFAULT 0,
+    done        INT NOT NULL DEFAULT 0,
+    error       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ
+);
+
+CREATE TABLE chat_sessions (
+    session_id  TEXT PRIMARY KEY,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE chat_messages (
     id            BIGSERIAL PRIMARY KEY,
     session_id    TEXT NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
     message_data  JSONB NOT NULL,
-    created_at    TIMESTAMP NOT NULL DEFAULT NOW()
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id
-    ON chat_messages(session_id, id);
+CREATE INDEX idx_chat_messages_session ON chat_messages(session_id, id);
